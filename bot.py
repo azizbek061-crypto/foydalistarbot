@@ -5,7 +5,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup as KB,
-                           InlineKeyboardButton as B, WebAppInfo)
+                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp)
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -92,7 +92,10 @@ async def admin_menu(c: CallbackQuery):
     await c.answer()
     what = c.data[4:]
     WAIT.pop(c.from_user.id, None)
-    if what == "send":
+    if what == "bal":
+        WAIT[c.from_user.id] = "BAL"
+        await c.message.answer("Foydalanuvchi ID va summani yozing: 123456789 +5000 (ayirish: -2000)")
+    elif what == "send":
         WAIT[c.from_user.id] = "SEND"
         await c.message.answer("Keyingi yuborgan xabaringiz HAMMAGA boradi. Bekor qilish: /admin")
     elif what == "ref":
@@ -106,6 +109,28 @@ async def admin_menu(c: CallbackQuery):
                                    reply_markup=buttons("st", i, "✅ Yuborildi", "↩️ Pulni qaytarish"))
         if not rows:
             await c.message.answer("Kutilayotgan 1 oylik Premium yo'q.")
+
+@dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: WAIT.get(m.from_user.id) == "BAL")
+async def change_balance(m: Message):
+    if m.from_user.id not in ADMINS:
+        return
+    part = m.text.split()
+    try:
+        uid, delta = int(part[0]), int("".join(part[1:]))
+        assert delta and abs(delta) <= 10_000_000
+    except Exception:
+        return await m.answer("Namuna: 123456789 +5000 yoki 123456789 -2000. Bekor qilish: /admin")
+    if not db.execute("UPDATE users SET bal=bal+? WHERE id=? AND bal+?>=0", (delta, uid, delta)).rowcount:
+        return await m.answer("Bunday foydalanuvchi yo'q yoki balansi yetarli emas.")
+    del WAIT[m.from_user.id]
+    db.execute("INSERT INTO topups(user,sum,status) VALUES(?,?,'done')", (uid, delta))
+    logging.info("balans: admin=%s user=%s delta=%s", m.from_user.id, uid, delta)
+    bal = user(uid)[0]
+    await m.answer(f"Bajarildi. ID {uid} balansi: {bal} so'm")
+    try:
+        await bot.send_message(uid, f"Balansingiz o'zgartirildi: {delta:+} so'm. Hozir: {bal} so'm")
+    except Exception:
+        logging.exception("mijozga xabar")
 
 @dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: m.from_user.id in WAIT)
 async def save_setting(m: Message):
@@ -148,13 +173,13 @@ async def admins(text, **kw):
 @dp.message(Command("start"), F.chat.type == "private")
 async def start(m: Message):
     bal, _ = user(m.from_user.id)
-    await m.answer(f"GiftOl Market\nBalans: {bal} so'm\nTo'ldirish: /topup 50000",
+    await reply(m, f"GiftOl Market\nBalans: {bal} so'm\nTo'ldirish: /topup 50000",
                    reply_markup=KB(inline_keyboard=[[B(text="🛒 Do'kon", web_app=WebAppInfo(url=URL))]]))
 
 @dp.message(Command("id"))
 async def my_id(m: Message):
     role = "admin" if m.from_user.id in ADMINS else "admin emas"
-    await m.answer(f"ID: {m.from_user.id} ({role})")
+    await reply(m, f"ID: {m.from_user.id} ({role})")
 
 @dp.message(Command("admin"), F.chat.type == "private")
 async def panel(m: Message):
@@ -163,7 +188,7 @@ async def panel(m: Message):
     WAIT.pop(m.from_user.id, None)
     def one(q):
         return db.execute(q).fetchone()[0]
-    await m.answer(f"Foydalanuvchilar: {one('SELECT COUNT(*) FROM users')}\n"
+    await reply(m, f"Foydalanuvchilar: {one('SELECT COUNT(*) FROM users')}\n"
                    f"Sotuv: {one(chr(83)+'ELECT COALESCE(SUM(price),0) FROM orders WHERE status=' + repr('done'))} so'm\n"
                    f"Kutilayotgan cheklar: {one('SELECT COUNT(*) FROM topups WHERE status=' + repr('wait'))}\n"
                    f"Balanslar jami: {one('SELECT COALESCE(SUM(bal),0) FROM users')} so'm\n\n"
@@ -172,7 +197,7 @@ async def panel(m: Message):
                    f"Referal bonusi: {REF_BONUS} so'm",
                    reply_markup=KB(inline_keyboard=[[B(text=t, callback_data="set:" + k)] for k, t in LABELS.items()] + [
                        [B(text=t, callback_data="adm:" + k)] for k, t in
-                       (("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]))
+                       (("bal", "💰 Balans o'zgartirish"), ("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]))
 
 async def subscribed(uid):
     if uid in ADMINS:
@@ -186,6 +211,29 @@ async def subscribed(uid):
         if x.status in ("left", "kicked") or (x.status == "restricted" and not x.is_member):
             return False
     return True
+
+LAST = {}
+
+async def drop(chat, msg):
+    try:
+        await bot.delete_message(chat, msg)
+    except Exception:
+        pass
+
+async def reply(m, text, **kw):
+    old = LAST.get(m.chat.id)
+    sent = await m.answer(text, **kw)
+    LAST[m.chat.id] = sent.message_id
+    if old:
+        await drop(m.chat.id, old)
+
+@dp.message.outer_middleware()
+async def clean(handler, m, data):
+    try:
+        return await handler(m, data)
+    finally:
+        if m.chat.type == "private" and (m.text or "").startswith("/"):
+            await drop(m.chat.id, m.message_id)
 
 @dp.message.outer_middleware()
 async def gate(handler, m, data):
@@ -208,7 +256,7 @@ async def referral(m: Message):
     me = await bot.me()
     n = db.execute("SELECT COUNT(*) FROM refs WHERE ref=?", (m.from_user.id,)).fetchone()[0]
     bonus = f"\nDo'stingiz birinchi marta balans to'ldirsa: +{REF_BONUS} so'm" if REF_BONUS else ""
-    await m.answer(f"https://t.me/{me.username}?start={m.from_user.id}\nTakliflar: {n}{bonus}")
+    await reply(m, f"https://t.me/{me.username}?start={m.from_user.id}\nTakliflar: {n}{bonus}")
 
 @dp.message(Command("send"), F.chat.type == "private")
 async def broadcast(m: Message):
@@ -241,10 +289,10 @@ async def send_all(m, msg_id):
 async def topup(m: Message, command: CommandObject):
     a = (command.args or "").replace(" ", "")
     if not (a.isdecimal() and 1000 <= int(a) <= 5_000_000):
-        return await m.answer("Summani yozing (1000 dan 5000000 gacha). Masalan: /topup 50000")
+        return await reply(m, "Summani yozing (1000 dan 5000000 gacha). Masalan: /topup 50000")
     user(m.from_user.id)
     db.execute("UPDATE users SET pending=? WHERE id=?", (int(a), m.from_user.id))
-    await m.answer(f"{a} so'm o'tkazing:\n{CARD}\n{OWNER}\n\nSo'ng chek rasmini shu yerga yuboring.")
+    await reply(m, f"{a} so'm o'tkazing:\n{CARD}\n{OWNER}\n\nSo'ng chek rasmini shu yerga yuboring.")
 
 @dp.message(F.photo | F.document.mime_type.startswith("image/"), F.chat.type == "private")
 async def receipt(m: Message):
@@ -398,6 +446,7 @@ async def main():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080))).start()
+    await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Do'kon", web_app=WebAppInfo(url=URL)))
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
