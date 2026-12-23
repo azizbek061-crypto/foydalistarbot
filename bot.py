@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user INTEGER, item TEX
 CREATE TABLE IF NOT EXISTS names(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE IF NOT EXISTS refs(id INTEGER PRIMARY KEY, ref INTEGER, paid INTEGER DEFAULT 0);
 """)
+db.execute("CREATE TABLE IF NOT EXISTS unames(id INTEGER PRIMARY KEY, username TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
 bot, dp = Bot(TOKEN), Dispatcher()
 
@@ -76,7 +77,7 @@ async def ask_setting(c: CallbackQuery):
     k = c.data[4:]
     WAIT[c.from_user.id] = k
     hint = "@kanal1,@kanal2 (o'chirish uchun -)" if k == "CHANNELS" else "so'mda raqam (o'chirish uchun 0)"
-    await c.message.answer(f"{LABELS[k]}: yangi qiymatni yozing, {hint}.")
+    await prompt(c, f"{LABELS[k]}: yangi qiymatni yozing, {hint}.")
     await c.answer()
 
 @dp.message(F.chat.type == "private", lambda m: WAIT.get(m.from_user.id) == "SEND" and not (m.text or "").startswith("/"))
@@ -92,15 +93,18 @@ async def admin_menu(c: CallbackQuery):
     await c.answer()
     what = c.data[4:]
     WAIT.pop(c.from_user.id, None)
-    if what == "bal":
+    if what == "back":
+        await send_panel(c.message.chat.id)
+        await drop(c.message.chat.id, c.message.message_id)
+    elif what == "bal":
         WAIT[c.from_user.id] = "BAL"
-        await c.message.answer("Foydalanuvchi ID va summani yozing: 123456789 +5000 (ayirish: -2000)")
+        await prompt(c, "ID yoki @username va summani yozing: @ali +5000 (ayirish: -2000)")
     elif what == "send":
         WAIT[c.from_user.id] = "SEND"
-        await c.message.answer("Keyingi yuborgan xabaringiz HAMMAGA boradi. Bekor qilish: /admin")
+        await prompt(c, "Keyingi yuborgan xabaringiz HAMMAGA boradi. Bekor qilish: /admin")
     elif what == "ref":
         rows = db.execute("SELECT ref,COUNT(*),SUM(paid) FROM refs GROUP BY ref ORDER BY 2 DESC LIMIT 10").fetchall()
-        await c.message.answer("Referal reyting:\n" + ("\n".join(
+        await prompt(c, "Referal reyting:\n" + ("\n".join(
             f"ID {u}: {n} ta taklif, {p} ta bonus" for u, n, p in rows) or "Hozircha bo'sh."))
     elif what == "p1":
         rows = db.execute("SELECT id,user,price FROM orders WHERE item='Premium 1 oy' AND status='manual' LIMIT 10").fetchall()
@@ -116,17 +120,21 @@ async def change_balance(m: Message):
         return
     part = m.text.split()
     try:
-        uid, delta = int(part[0]), int("".join(part[1:]))
+        who, delta = part[0], int("".join(part[1:]))
         assert delta and abs(delta) <= 10_000_000
+        if who.startswith("@"):
+            uid = db.execute("SELECT id FROM unames WHERE username=?", (who[1:].lower(),)).fetchone()[0]
+        else:
+            uid = int(who)
     except Exception:
-        return await m.answer("Namuna: 123456789 +5000 yoki 123456789 -2000. Bekor qilish: /admin")
+        return await reply(m, "Topilmadi yoki format xato. Namuna: @ali +5000. U avval botga /start yozgan bo'lsin. Bekor qilish: /admin")
     if not db.execute("UPDATE users SET bal=bal+? WHERE id=? AND bal+?>=0", (delta, uid, delta)).rowcount:
-        return await m.answer("Bunday foydalanuvchi yo'q yoki balansi yetarli emas.")
+        return await reply(m, "Foydalanuvchi yo'q yoki balansi yetarli emas. Bekor qilish: /admin")
     del WAIT[m.from_user.id]
     db.execute("INSERT INTO topups(user,sum,status) VALUES(?,?,'done')", (uid, delta))
     logging.info("balans: admin=%s user=%s delta=%s", m.from_user.id, uid, delta)
     bal = user(uid)[0]
-    await m.answer(f"Bajarildi. ID {uid} balansi: {bal} so'm")
+    await send_panel(m.chat.id, f"✅ ID {uid} balansi: {bal} so'm")
     try:
         await bot.send_message(uid, f"Balansingiz o'zgartirildi: {delta:+} so'm. Hozir: {bal} so'm")
     except Exception:
@@ -142,15 +150,15 @@ async def save_setting(m: Message):
                 me = await bot.get_chat_member(ch, (await bot.me()).id)
                 assert me.status == "administrator"
             except Exception:
-                return await m.answer(f"{ch}: kanal topilmadi yoki bot unda admin emas. Qayta yozing.")
+                return await reply(m, f"{ch}: kanal topilmadi yoki bot unda admin emas. Qayta yozing.")
     else:
         v = v.replace(" ", "")
         if not (v.isdecimal() and int(v) <= 10_000_000):
-            return await m.answer("Faqat raqam yozing.")
+            return await reply(m, "Faqat raqam yozing.")
     db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, v))
     apply(k, v)
     del WAIT[m.from_user.id]
-    await m.answer(f"Saqlandi. {LABELS[k]}: {v or 'o‘chirildi'}")
+    await send_panel(m.chat.id, f"✅ {LABELS[k]}: {v or 'o‘chirildi'}")
 
 def user(uid):
     db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
@@ -181,23 +189,36 @@ async def my_id(m: Message):
     role = "admin" if m.from_user.id in ADMINS else "admin emas"
     await reply(m, f"ID: {m.from_user.id} ({role})")
 
-@dp.message(Command("admin"), F.chat.type == "private")
-async def panel(m: Message):
-    if m.from_user.id not in ADMINS:
-        return
-    WAIT.pop(m.from_user.id, None)
+async def send_panel(chat, note=""):
     def one(q):
         return db.execute(q).fetchone()[0]
-    await reply(m, f"Foydalanuvchilar: {one('SELECT COUNT(*) FROM users')}\n"
-                   f"Sotuv: {one(chr(83)+'ELECT COALESCE(SUM(price),0) FROM orders WHERE status=' + repr('done'))} so'm\n"
-                   f"Kutilayotgan cheklar: {one('SELECT COUNT(*) FROM topups WHERE status=' + repr('wait'))}\n"
-                   f"Balanslar jami: {one('SELECT COALESCE(SUM(bal),0) FROM users')} so'm\n\n"
-                   f"1 oylik Premium: {ITEMS.get('Premium 1 oy', ['sotilmaydi'])[0]}\n"
-                   f"Kanallar: {', '.join(CHANNELS) or 'yo‘q'}\n"
-                   f"Referal bonusi: {REF_BONUS} so'm",
-                   reply_markup=KB(inline_keyboard=[[B(text=t, callback_data="set:" + k)] for k, t in LABELS.items()] + [
-                       [B(text=t, callback_data="adm:" + k)] for k, t in
-                       (("bal", "💰 Balans o'zgartirish"), ("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]))
+    text = (note + "\n\n" if note else "") + (
+        f"Foydalanuvchilar: {one('SELECT COUNT(*) FROM users')}\n"
+        f"Sotuv: {one('''SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done' ''')} so'm\n"
+        f"Kutilayotgan cheklar: {one('''SELECT COUNT(*) FROM topups WHERE status='wait' ''')}\n"
+        f"Balanslar jami: {one('SELECT COALESCE(SUM(bal),0) FROM users')} so'm\n\n"
+        f"1 oylik Premium: {ITEMS.get('Premium 1 oy', ['sotilmaydi'])[0]}\n"
+        f"Kanallar: {', '.join(CHANNELS) or 'yo‘q'}\n"
+        f"Referal bonusi: {REF_BONUS} so'm")
+    kb = [[B(text=t, callback_data="set:" + k)] for k, t in LABELS.items()]
+    kb += [[B(text=t, callback_data="adm:" + k)] for k, t in (("bal", "💰 Balans o'zgartirish"),
+           ("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]
+    old = LAST.get(chat)
+    LAST[chat] = (await bot.send_message(chat, text, reply_markup=KB(inline_keyboard=kb))).message_id
+    if old:
+        await drop(chat, old)
+
+async def prompt(c, text):
+    back = KB(inline_keyboard=[[B(text="⬅️ Orqaga", callback_data="adm:back")]])
+    sent = await c.message.answer(text, reply_markup=back)
+    LAST[c.message.chat.id] = sent.message_id
+    await drop(c.message.chat.id, c.message.message_id)
+
+@dp.message(Command("admin"), F.chat.type == "private")
+async def panel(m: Message):
+    if m.from_user.id in ADMINS:
+        WAIT.pop(m.from_user.id, None)
+        await send_panel(m.chat.id)
 
 async def subscribed(uid):
     if uid in ADMINS:
@@ -229,10 +250,11 @@ async def reply(m, text, **kw):
 
 @dp.message.outer_middleware()
 async def clean(handler, m, data):
+    typed = WAIT.get(m.from_user.id) not in (None, "SEND")
     try:
         return await handler(m, data)
     finally:
-        if m.chat.type == "private" and (m.text or "").startswith("/"):
+        if m.chat.type == "private" and m.text and (typed or m.text.startswith("/")):
             await drop(m.chat.id, m.message_id)
 
 @dp.message.outer_middleware()
@@ -243,6 +265,7 @@ async def gate(handler, m, data):
     part = (m.text or "").split()
     new = not db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
     user(uid)
+    db.execute("INSERT OR REPLACE INTO unames VALUES(?,?)", (uid, (m.from_user.username or "").lower()))
     if new and len(part) == 2 and part[0] == "/start" and part[1].isdecimal():
         ref = int(part[1])
         if ref != uid and db.execute("SELECT 1 FROM users WHERE id=?", (ref,)).fetchone():
@@ -403,6 +426,7 @@ async def api(req):
         return web.json_response({"error": "Avval kanalga obuna bo'ling: " + " ".join(CHANNELS)}, status=403)
     bal, _ = user(tg.id)
     db.execute("INSERT OR REPLACE INTO names VALUES(?,?)", (tg.id, tg.first_name))
+    db.execute("INSERT OR REPLACE INTO unames VALUES(?,?)", (tg.id, (tg.username or "").lower()))
     if "topup" in data:
         a = data["topup"]
         if type(a) is not int or not 1000 <= a <= 5_000_000:
