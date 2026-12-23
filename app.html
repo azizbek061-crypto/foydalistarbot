@@ -1,0 +1,42 @@
+<!doctype html><html lang="uz"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#09090b;color:#f4f4f5;font:15px Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:14px 14px 90px}
+.c{background:#ffffff0d;border:1px solid #ffffff1a;border-radius:20px;padding:14px;margin:10px 0;backdrop-filter:blur(20px)}
+.hero{background:linear-gradient(120deg,#3b2a05,#171744,#3a1224,#3b2a05);background-size:300% 100%;animation:m 10s linear infinite}@keyframes m{to{background-position:300% 0}}
+.hero b{font-size:32px;display:block}.star{float:right;font-size:46px;animation:f 3s ease-in-out infinite}@keyframes f{50%{transform:translateY(-8px) rotate(12deg)}}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+button,input{font:inherit;color:inherit;background:#ffffff0d;border:1px solid #ffffff1f;border-radius:16px;padding:12px 8px;transition:.2s}button:active{transform:scale(.95)}input{width:100%;margin:6px 0}
+.on{border-color:#f5b82e;box-shadow:0 0 18px #f5b82e66}.p{width:100%;border:0;background:linear-gradient(90deg,#f5b82e,#ffd977);color:#201600;font-weight:800;margin-top:8px}.p:disabled{opacity:.5}
+.big{font-size:36px;display:block;animation:f 3s ease-in-out infinite}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#111114ee;padding:8px 6px calc(8px + env(safe-area-inset-bottom))}nav button{flex:1;border:0;background:none;font-size:12px}nav .on{background:#ffffff14;box-shadow:none}
+.r{display:flex;justify-content:space-between;gap:8px}#v{animation:in .35s}@keyframes in{from{opacity:0;transform:translateY(12px)}}
+</style><main id="v"></main><nav id="n"></nav><script>
+const tg=window.Telegram.WebApp;tg.ready();tg.expand();
+const $=s=>document.querySelector(s),sum=n=>n.toLocaleString('ru').replace(/\s/g,'\u00a0')+'\u00a0so\'m';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+let D={bal:0,prices:{},orders:[],topups:[],top:[]},tab='home',kind='stars',pick=null,to='';
+const call=async b=>(await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init:tg.initData,...b})})).json();
+async function load(){try{const d=await call({});if(d.error)throw d.error;D=d}catch(e){tg.showAlert('Yuklanmadi. Botdan qayta oching.')}draw()}
+const ST={done:'✅ Bajarildi',manual:'⏳ Jarayonda',new:'⏳ Jarayonda',failed:'↩️ Qaytarildi',rejected:'↩️ Qaytarildi',wait:'⏳ Tekshirilmoqda'};
+const rows=a=>a.map(o=>`<div class="c r"><span>${esc(o[0])}<br><small>${ST[o[2]]||o[2]}</small></span><b>${sum(o[1])}</b></div>`).join('')||'<p class="c">Hozircha yozuv yo\'q.</p>';
+const ic={Yurak:'💝',Ayiqcha:'🧸',Atirgul:'🌹',Uzuk:'💍',Olmos:'💎',stars:'⭐',premium:'👑'};
+function draw(){
+const u=tg.initDataUnsafe.user||{};let h='';
+if(tab=='home')h=`<h3>Salom, ${esc(u.first_name||'')}</h3><div class="c hero"><span class="star">⭐</span>Balans<b id="bal">${sum(D.bal)}</b></div><div class="g">${[['stars','⭐ Stars'],['premium','👑 Premium'],['gift','🎁 Gift']].map(([k,t])=>`<button data-go="${k}">${t}</button>`).join('')}</div><h3>So'nggi buyurtmalar</h3>${rows(D.orders.slice(0,3))}`;
+if(tab=='shop'){const l=Object.entries(D.prices).filter(([,v])=>v[1]==kind);
+h=`<div class="g">${['stars','premium','gift'].map(k=>`<button class="${k==kind?'on':''}" data-go="${k}">${k}</button>`).join('')}</div>${kind=='stars'?`<input id="to" placeholder="@username (kimga)" value="${esc(to)}"><button data-me>O'zimga</button>`:'<p>Sovg\'a o\'zingizning hisobingizga yuboriladi.</p>'}<div class="g" style="margin-top:8px">${l.map(([n,v])=>`<button class="${n==pick?'on':''}" data-pick="${n}"><span class="big">${ic[n]||ic[v[1]]}</span>${n}<br><small>${sum(v[0])}</small></button>`).join('')}</div><button class="p" id="buy" ${pick?'':'disabled'}>Sotib olish${pick?' · '+sum(D.prices[pick][0]):''}</button>`}
+if(tab=='hist')h=`<h3>Buyurtmalar</h3>${rows(D.orders)}<h3>To'ldirishlar</h3>${rows(D.topups)}`;
+if(tab=='top')h='<h3>Reyting</h3>'+(D.top.map((t,i)=>`<div class="c r ${i<3?'on':''}"><span>${['🥇','🥈','🥉'][i]||'#'+(i+1)} ${esc(t[0])} (${t[1]})</span><b>${sum(t[2])}</b></div>`).join('')||'<p class="c">Birinchi bo\'ling!</p>');
+if(tab=='me')h=`<div class="c">${esc(u.first_name||'')}<br>ID: ${u.id||''}</div><div class="c">Hisobni to'ldirish<input id="am" type="number" placeholder="Summa, so'm"><button class="p" id="up">Davom etish</button></div>`;
+$('#v').innerHTML=h;
+$('#n').innerHTML=[['home','🏠<br>Bosh'],['shop','🛒<br>Do\'kon'],['hist','🧾<br>Tarix'],['top','🏆<br>Reyting'],['me','👤<br>Profil']].map(([k,t])=>`<button class="${k==tab?'on':''}" data-tab="${k}">${t}</button>`).join('')}
+document.onclick=async e=>{const b=e.target.closest('button');if(!b||b.disabled)return;const d=b.dataset;tg.HapticFeedback.impactOccurred('light');
+if(d.tab){tab=d.tab;draw()}else if(d.go){tab='shop';kind=d.go;pick=null;draw()}else if(d.pick){pick=d.pick;draw()}else if('me'in d){to=tg.initDataUnsafe.user.username||'';draw()}
+else if(b.id=='buy'){const name=pick;if(kind=='stars'&&!/^@?\w{4,32}$/.test(to))return tg.showAlert('Username kiriting.');
+tg.showConfirm(`${name}${kind=='stars'?' → @'+to.replace('@',''):''}: ${sum(D.prices[name][0])}. Sotib olasizmi?`,async ok=>{if(!ok)return;b.disabled=true;
+try{const r=await call({items:{[name]:1},total:D.prices[name][0],to});if(r.error)tg.showAlert(r.error);else{tg.HapticFeedback.notificationOccurred('success');tg.showAlert('🎉 '+r.result.join('; '))}}catch{tg.showAlert('Javob kelmadi. Qayta bosishdan oldin Tarixni tekshiring.')}pick=null;load()})}
+else if(b.id=='up'){const r=await call({topup:+$('#am').value});if(r.error)tg.showAlert(r.error);else tg.close()}};
+document.oninput=e=>{if(e.target.id=='to')to=e.target.value.trim()};
+draw();load();
+</script></html>
