@@ -37,6 +37,8 @@ if os.getenv("PREMIUM1_PRICE"):
 CHANNELS = [c.strip() for c in os.getenv("CHANNELS", "").split(",") if c.strip()]
 REF_BONUS = int(os.getenv("REF_BONUS", "0"))
 
+DAILY_MAX, REVIEWS = 200, ""
+
 def manual(n):
     _, kind, val = ITEMS[n]
     return kind == "stars" or (kind == "premium" and val[0] == 1)
@@ -50,15 +52,20 @@ CREATE TABLE IF NOT EXISTS names(id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE IF NOT EXISTS refs(id INTEGER PRIMARY KEY, ref INTEGER, paid INTEGER DEFAULT 0);
 """)
 db.execute("CREATE TABLE IF NOT EXISTS unames(id INTEGER PRIMARY KEY, username TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY, url TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
 bot, dp = Bot(TOKEN), Dispatcher()
 
 def apply(k, v):
-    global REF_BONUS
+    global REF_BONUS, DAILY_MAX, REVIEWS
     if k == "CHANNELS":
         CHANNELS[:] = [c.strip() for c in v.split(",") if c.strip()]
     elif k == "REF_BONUS":
         REF_BONUS = int(v)
+    elif k == "DAILY_MAX":
+        DAILY_MAX = int(v)
+    elif k == "REVIEWS":
+        REVIEWS = v
     elif int(v):
         ITEMS["Premium 1 oy"] = (int(v), "premium", (1, 0))
     else:
@@ -76,7 +83,7 @@ async def ask_setting(c: CallbackQuery):
         return await c.answer()
     k = c.data[4:]
     WAIT[c.from_user.id] = k
-    hint = "@kanal1,@kanal2 (o'chirish uchun -)" if k == "CHANNELS" else "so'mda raqam (o'chirish uchun 0)"
+    hint = "@kanal1,@kanal2 (o'chirish uchun -)" if k in ("CHANNELS", "REVIEWS") else "so'mda raqam (o'chirish uchun 0)"
     await prompt(c, f"{LABELS[k]}: yangi qiymatni yozing, {hint}.")
     await c.answer()
 
@@ -114,6 +121,135 @@ async def admin_menu(c: CallbackQuery):
         if not rows:
             await c.message.answer("Kutilayotgan 1 oylik Premium yo'q.")
 
+import random, datetime as dt
+db.executescript("""
+CREATE TABLE IF NOT EXISTS daily(id INTEGER, day TEXT, PRIMARY KEY(id,day));
+CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, amount INTEGER, lim INTEGER);
+CREATE TABLE IF NOT EXISTS used(code TEXT, id INTEGER, PRIMARY KEY(code,id));
+CREATE TABLE IF NOT EXISTS ratings(ord INTEGER PRIMARY KEY, stars INTEGER);
+CREATE TABLE IF NOT EXISTS joined(id INTEGER PRIMARY KEY, ts TEXT, info TEXT, status TEXT, msgs TEXT);
+CREATE TABLE IF NOT EXISTS rewards(month TEXT PRIMARY KEY);
+""")
+if "ts" not in [c[1] for c in db.execute("PRAGMA table_info(orders)")]:
+    db.execute("ALTER TABLE orders ADD COLUMN ts TEXT DEFAULT ''")
+db.execute("CREATE TRIGGER IF NOT EXISTS ots AFTER INSERT ON orders BEGIN UPDATE orders SET ts=datetime('now','+5 hours') WHERE id=NEW.id; END")
+LABELS.update(DAILY_MAX="Kunlik sovg'a (eng ko'pi)", REVIEWS="Fikrlar kanali")
+
+def now():
+    return dt.datetime.utcnow() + dt.timedelta(hours=5)
+
+async def channel_status(uid):
+    out = []
+    for ch in CHANNELS:
+        try:
+            x = await bot.get_chat_member(ch, uid)
+            ok = x.status not in ("left", "kicked") and getattr(x, "is_member", True)
+            out.append(f"{ch}: {'✅ obuna' if ok else '❌ obuna emas'}")
+        except Exception:
+            out.append(f"{ch}: ❔ tekshirib bo'lmadi")
+    return "\n".join(out) or "Majburiy kanal yo'q"
+
+async def track(m, new):
+    u = m.from_user
+    status = await channel_status(u.id)
+    if new:
+        ref = db.execute("SELECT ref FROM refs WHERE id=?", (u.id,)).fetchone()
+        info = (f"🆕 Yangi foydalanuvchi\nID: {u.id}\nUsername: {'@' + u.username if u.username else 'yo‘q'}\n"
+                f"Vaqt: {now():%d.%m.%Y %H:%M}\nTaklif qilgan: {ref[0] if ref else 'o‘zi kirgan'}")
+        sent = []
+        for a in ADMINS:
+            try:
+                sent.append(f"{a}:{(await bot.send_message(a, info + chr(10) + status)).message_id}")
+            except Exception:
+                logging.exception("yangi foydalanuvchi xabari")
+        db.execute("INSERT OR IGNORE INTO joined VALUES(?,?,?,?,?)", (u.id, str(now()), info, status, ",".join(sent)))
+        return
+    row = db.execute("SELECT info,status,msgs FROM joined WHERE id=?", (u.id,)).fetchone()
+    if row and row[1] != status:
+        db.execute("UPDATE joined SET status=? WHERE id=?", (status, u.id))
+        for pair in filter(None, row[2].split(",")):
+            a, mid = map(int, pair.split(":"))
+            try:
+                await bot.edit_message_text(row[0] + "\n" + status, chat_id=a, message_id=mid)
+            except Exception:
+                pass
+
+async def ask_rating(uid, order):
+    kb = KB(inline_keyboard=[[B(text=f"{n}⭐", callback_data=f"rate:{order}:{n}") for n in range(1, 6)]])
+    try:
+        await bot.send_message(uid, "Xaridingiz yoqdimi? Baholang:", reply_markup=kb)
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("rate:"))
+async def rate(c: CallbackQuery):
+    _, order, n = c.data.split(":")
+    row = db.execute("SELECT item FROM orders WHERE id=? AND user=? AND status='done'", (order, c.from_user.id)).fetchone()
+    if not row or n not in "12345" or not db.execute("INSERT OR IGNORE INTO ratings VALUES(?,?)", (order, n)).rowcount:
+        return await c.answer()
+    await c.answer("Rahmat!")
+    await c.message.edit_text("Bahoyingiz uchun rahmat 🌿")
+    if REVIEWS and int(n) >= 4:
+        try:
+            await bot.send_message(REVIEWS, f"{'⭐' * int(n)}\n{c.from_user.first_name[:1]}*** — {row[0]}")
+        except Exception:
+            logging.exception("fikr kanali")
+
+@dp.message(Command("promo"), F.chat.type == "private")
+async def promo(m: Message, command: CommandObject):
+    code = (command.args or "").strip().upper()
+    row = db.execute("SELECT amount,lim FROM promos WHERE code=?", (code,)).fetchone()
+    n = db.execute("SELECT COUNT(*) FROM used WHERE code=?", (code,)).fetchone()[0]
+    if not row or n >= row[1] or not db.execute("INSERT OR IGNORE INTO used VALUES(?,?)", (code, m.from_user.id)).rowcount:
+        return await reply(m, "Promokod noto'g'ri, tugagan yoki ishlatilgan. Namuna: /promo KOD")
+    credit(m.from_user.id, row[0])
+    db.execute("INSERT INTO topups(user,sum,status) VALUES(?,?,'done')", (m.from_user.id, row[0]))
+    await reply(m, f"🎉 Balansga {row[0]} so'm qo'shildi.")
+
+@dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: WAIT.get(m.from_user.id) == "PROMO")
+async def new_promo(m: Message):
+    try:
+        code, amount, lim = m.text.split()
+        amount, lim = int(amount), int(lim)
+        assert 0 < amount <= 100000 and 0 < lim <= 100000
+    except Exception:
+        return await reply(m, "Namuna: INSTA 1000 50 (kod, summa, nechta odam). Bekor qilish: /admin")
+    db.execute("INSERT OR REPLACE INTO promos VALUES(?,?,?)", (code.upper(), amount, lim))
+    del WAIT[m.from_user.id]
+    await send_panel(m.chat.id, f"✅ Promokod {code.upper()} tayyor. Foydalanuvchi: /promo {code.upper()}")
+
+@dp.callback_query(F.data.startswith("x:"))
+async def extra_admin(c: CallbackQuery):
+    if c.from_user.id not in ADMINS:
+        return await c.answer()
+    await c.answer()
+    month = (now().replace(day=1) - dt.timedelta(days=1)).strftime("%Y-%m")
+    top = db.execute("SELECT user,SUM(price) FROM orders WHERE status='done' AND ts LIKE ? GROUP BY user ORDER BY 2 DESC LIMIT 3", (month + "%",)).fetchall()
+    if c.data == "x:promo":
+        WAIT[c.from_user.id] = "PROMO"
+        rows = db.execute("SELECT code,amount,lim,(SELECT COUNT(*) FROM used WHERE used.code=promos.code) FROM promos").fetchall()
+        report = "\n".join(f"{k}: {a} so'm, {n}/{l} ishlatilgan" for k, a, l, n in rows)
+        await prompt(c, f"{report}\n\nYangi promokod: KOD summa soni\nNamuna: INSTA 1000 50")
+    elif c.data == "x:month":
+        kb = [[B(text="🎁 Sovg'alarni yuborish", callback_data="x:give")]] if top else []
+        kb.append([B(text="⬅️ Orqaga", callback_data="adm:back")])
+        await c.message.edit_text(f"{month} top-3:\n" + ("\n".join(f"{i}. ID {u}: {s} so'm" for i, (u, s) in enumerate(top, 1)) or "Xarid yo'q."),
+                                  reply_markup=KB(inline_keyboard=kb))
+    elif c.data == "x:give" and top and db.execute("INSERT OR IGNORE INTO rewards VALUES(?)", (month,)).rowcount:
+        await c.message.edit_reply_markup(reply_markup=None)
+        gifts = (await bot.get_available_gifts()).gifts
+        result = []
+        for (uid, _), want in zip(top, (("🌹", 25), ("🧸", 15), ("💝", 15))):
+            try:
+                g = next(g for g in gifts if (g.sticker.emoji, g.star_count) == want)
+                await bot.send_gift(gift_id=g.id, user_id=uid, text="Oylik reyting mukofoti!")
+                result.append(f"{uid}: yuborildi {want[0]}")
+            except Exception as e:
+                result.append(f"{uid}: yuborilmadi ({type(e).__name__}), qo'lda yuboring")
+        await c.message.answer("\n".join(result))
+    else:
+        await c.message.answer("Bu oy uchun mukofot allaqachon berilgan yoki xarid yo'q.")
+
 @dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: WAIT.get(m.from_user.id) == "BAL")
 async def change_balance(m: Message):
     if m.from_user.id not in ADMINS:
@@ -143,7 +279,7 @@ async def change_balance(m: Message):
 @dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: m.from_user.id in WAIT)
 async def save_setting(m: Message):
     k, v = WAIT[m.from_user.id], m.text.strip()
-    if k == "CHANNELS":
+    if k in ("CHANNELS", "REVIEWS"):
         v = "" if v == "-" else v.replace(" ", "")
         for ch in filter(None, v.split(",")):
             try:
@@ -178,11 +314,65 @@ async def admins(text, **kw):
         except Exception:
             logging.exception("admin xabari")
 
+def green(text, **kw):
+    return B(text=text, style="success", **kw)
+
+def home_kb():
+    return KB(inline_keyboard=[[green("🛍 Do'konga o'tish", web_app=WebAppInfo(url=URL))],
+        [green("🎁 Kunlik sovg'a", callback_data="u:daily")],
+        [green("💳 Balans to'ldirish", callback_data="u:top"), green("👥 Referal", callback_data="u:ref")]])
+
+def welcome(uid, name):
+    return (f"👋 Assalomu alaykum, {name}!\n\n"
+            "🌿 Foydalistarbot'ga xush kelibsiz.\n\n"
+            "⭐ Stars, 👑 Premium va 🎁 sovg'alarni shu yerdan oson olasiz. "
+            "Premium (3, 6, 12 oy) va sovg'alar avtomatik yuboriladi, "
+            "Stars buyurtmangizni esa admin yetkazib beradi.\n\n"
+            f"💰 Balansingiz: {user(uid)[0]} so'm")
+
 @dp.message(Command("start"), F.chat.type == "private")
 async def start(m: Message):
-    bal, _ = user(m.from_user.id)
-    await reply(m, f"GiftOl Market\nBalans: {bal} so'm\nTo'ldirish: /topup 50000",
-                   reply_markup=KB(inline_keyboard=[[B(text="🛒 Do'kon", web_app=WebAppInfo(url=URL))]]))
+    await reply(m, welcome(m.from_user.id, m.from_user.first_name), reply_markup=home_kb())
+
+@dp.callback_query(F.data.startswith(("u:", "amt:")))
+async def user_menu(c: CallbackQuery):
+    uid = c.from_user.id
+    if not await subscribed(uid):
+        return await c.answer("Avval kanalga obuna bo'ling.", show_alert=True)
+    await c.answer()
+    back = [green("⬅️ Orqaga", callback_data="u:home")]
+    if c.data == "u:home":
+        text, kb = welcome(uid, c.from_user.first_name), home_kb()
+    elif c.data == "u:daily":
+        user(uid)
+        if not DAILY_MAX:
+            text = "Kunlik sovg'a hozircha yopiq."
+        elif db.execute("INSERT OR IGNORE INTO daily VALUES(?,?)", (uid, f"{now():%Y-%m-%d}")).rowcount:
+            win = random.randint(min(50, DAILY_MAX), DAILY_MAX)
+            credit(uid, win)
+            text = f"🎁 Qutidan {win} so'm chiqdi! Ertaga yana keling."
+        else:
+            text = "Bugungi sovg'ani oldingiz. Ertaga yana keling 🌿"
+        kb = KB(inline_keyboard=[back])
+    elif c.data == "u:top":
+        rows = [[green(f"{v} so'm", callback_data=f"amt:{v}") for v in pair]
+                for pair in ((10000, 25000), (50000, 100000), (250000, 500000))]
+        text, kb = "💳 Summani tanlang.\nBoshqa summa: /topup 70000", KB(inline_keyboard=rows + [back])
+    elif c.data == "u:ref":
+        me = await bot.me()
+        n = db.execute("SELECT COUNT(*) FROM refs WHERE ref=?", (uid,)).fetchone()[0]
+        bonus = f"\n🎁 Har bir do'st uchun bonus: {REF_BONUS} so'm (u 10000+ so'm to'ldirsa)" if REF_BONUS else ""
+        text = f"👥 Do'stlaringizni taklif qiling:\nhttps://t.me/{me.username}?start={uid}\n\nTakliflar: {n}{bonus}"
+        kb = KB(inline_keyboard=[back])
+    else:
+        amount = c.data[4:]
+        if not (c.data.startswith("amt:") and amount.isdecimal() and 1000 <= int(amount) <= 5_000_000):
+            return
+        user(uid)
+        db.execute("UPDATE users SET pending=? WHERE id=?", (int(amount), uid))
+        text = f"💳 {amount} so'm o'tkazing:\n{CARD}\n{OWNER}\n\n📸 So'ng chek rasmini shu yerga yuboring."
+        kb = KB(inline_keyboard=[back])
+    await c.message.edit_text(text, reply_markup=kb)
 
 @dp.message(Command("id"))
 async def my_id(m: Message):
@@ -203,6 +393,7 @@ async def send_panel(chat, note=""):
     kb = [[B(text=t, callback_data="set:" + k)] for k, t in LABELS.items()]
     kb += [[B(text=t, callback_data="adm:" + k)] for k, t in (("bal", "💰 Balans o'zgartirish"),
            ("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]
+    kb += [[B(text="🎟 Promokod", callback_data="x:promo"), B(text="🏆 Oylik top-3", callback_data="x:month")]]
     old = LAST.get(chat)
     LAST[chat] = (await bot.send_message(chat, text, reply_markup=KB(inline_keyboard=kb))).message_id
     if old:
@@ -270,6 +461,7 @@ async def gate(handler, m, data):
         ref = int(part[1])
         if ref != uid and db.execute("SELECT 1 FROM users WHERE id=?", (ref,)).fetchone():
             db.execute("INSERT OR IGNORE INTO refs(id,ref) VALUES(?,?)", (uid, ref))
+    await track(m, new)
     if not await subscribed(uid):
         return await m.answer("Avval kanalga obuna bo'ling:\n" + "\n".join(CHANNELS) + "\n\nSo'ng /start bosing.")
     return await handler(m, data)
@@ -370,6 +562,8 @@ async def decide(c: CallbackQuery):
         await bot.send_message(uid, text)
     except Exception:
         logging.exception("mijozga xabar")
+    if kind == "st" and ok == "1":
+        await ask_rating(uid, int(i))
 
 async def deliver(tg, name, to=""):
     price, kind, val = ITEMS[name]
@@ -391,6 +585,7 @@ async def deliver(tg, name, to=""):
                 raise LookupError("gift topilmadi")
             await bot.send_gift(gift_id=g.id, user_id=tg.id)
         mark("done")
+        await ask_rating(tg.id, i)
         return f"{name}: yuborildi"
     except (TelegramBadRequest, TelegramForbiddenError, LookupError) as e:
         mark("failed")
@@ -426,6 +621,7 @@ async def api(req):
         return web.json_response({"error": "Avval kanalga obuna bo'ling: " + " ".join(CHANNELS)}, status=403)
     bal, _ = user(tg.id)
     db.execute("INSERT OR REPLACE INTO names VALUES(?,?)", (tg.id, tg.first_name))
+    db.execute("INSERT OR REPLACE INTO photos VALUES(?,?)", (tg.id, tg.photo_url or ""))
     db.execute("INSERT OR REPLACE INTO unames VALUES(?,?)", (tg.id, (tg.username or "").lower()))
     if "topup" in data:
         a = data["topup"]
@@ -442,7 +638,7 @@ async def api(req):
         return web.json_response({"bal": bal, "prices": ITEMS,
             "orders": q("SELECT item,price,status FROM orders WHERE user=? ORDER BY id DESC LIMIT 30", tg.id),
             "topups": q("SELECT 'Balans',sum,status FROM topups WHERE user=? ORDER BY id DESC LIMIT 30", tg.id),
-            "top": q("SELECT n.name,COUNT(*),SUM(o.price) FROM orders o JOIN names n ON n.id=o.user WHERE o.status='done' GROUP BY o.user ORDER BY 3 DESC LIMIT 10")})
+            "top": q("SELECT n.name,COUNT(*),SUM(o.price),p.url FROM orders o JOIN names n ON n.id=o.user LEFT JOIN photos p ON p.id=o.user WHERE o.status='done' GROUP BY o.user ORDER BY 3 DESC LIMIT 10")})
     to = str(data.get("to") or tg.username or "").lstrip("@")
     cost = sum(ITEMS[n][0] for n in names)
     if data.get("total") != cost:
