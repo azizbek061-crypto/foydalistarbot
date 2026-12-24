@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup as KB,
-                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp, BufferedInputFile, LabeledPrice, PreCheckoutQuery)
+                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp, BufferedInputFile, LabeledPrice, PreCheckoutQuery, MessageEntity, BotCommand, BotCommandScopeChat)
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -26,6 +26,13 @@ ITEMS = {
     "Atirgul": (6000, "gift", ("🌹", 25)),
     "Uzuk": (24000, "gift", ("💍", 100)),
     "Olmos": (24000, "gift", ("💎", 100)),
+    "Quti": (6000, "gift", ("🎁", 25)),
+    "Tort": (12000, "gift", ("🎂", 50)),
+    "Guldasta": (12000, "gift", ("💐", 50)),
+    "Raketa": (12000, "gift", ("🚀", 50)),
+    "Shampan": (12000, "gift", ("🍾", 50)),
+    "Farishta ayiqcha": (12000, "gift", ("🧸", 50)),
+    "Kubok": (24000, "gift", ("🏆", 100)),
     "50 Stars": (11200, "stars", 50),
     "100 Stars": (22000, "stars", 100),
     "500 Stars": (100000, "stars", 500),
@@ -207,6 +214,75 @@ async def promo(m: Message, command: CommandObject):
     db.execute("INSERT INTO topups(user,sum,status) VALUES(?,?,'done')", (m.from_user.id, row[0]))
     await reply(m, f"🎉 Balansga {row[0]} so'm qo'shildi.")
 
+HELP_USER = "uzmnv"
+
+async def bold_first(make_request, bot_, method):
+    # Har bir ko'p qatorli xabarning birinchi qatori qalin
+    for attr, ent in (("text", "entities"), ("caption", "caption_entities")):
+        t = getattr(method, attr, None)
+        if isinstance(t, str) and "\n" in t and hasattr(method, ent) and not getattr(method, ent):
+            n = len(t.split("\n")[0].encode("utf-16-le")) // 2
+            if n:
+                method = method.model_copy(update={ent: [MessageEntity(type="bold", offset=0, length=n)]})
+    return await make_request(bot_, method)
+
+bot.session.middleware(bold_first)
+
+def help_kb():
+    return KB(inline_keyboard=[[B(text="💬 Adminga yozish", url=f"https://t.me/{HELP_USER}")],
+                               [B(text="✍️ Muammoni bot orqali yuborish", callback_data="help")]])
+
+@dp.message(Command("help"), F.chat.type == "private")
+async def help_cmd(m: Message):
+    WAIT.pop(m.from_user.id, None)
+    await reply(m, f"🆘 Yordam\nMuammo bo'lsa, @{HELP_USER} ga yozing yoki shu yerdan yuboring.", reply_markup=help_kb())
+
+@dp.callback_query(F.data == "help")
+async def help_start(c: CallbackQuery):
+    WAIT[c.from_user.id] = "HELP"
+    await c.answer()
+    await c.message.answer("✍️ Muammoingizni bitta xabarda yozing (rasm ham mumkin). Bekor qilish: /start")
+
+@dp.message(F.chat.type == "private", lambda m: WAIT.get(m.from_user.id) == "HELP" and not (m.text or "").startswith("/"))
+async def help_send(m: Message):
+    del WAIT[m.from_user.id]
+    u = m.from_user
+    for a in ADMINS:
+        try:
+            await bot.send_message(a, f"🆘 Yordam so'rovi\nID {u.id}\n{u.first_name} {'@' + u.username if u.username else ''}\nJavob uchun shu xabarga reply qiling.")
+            await bot.copy_message(a, m.chat.id, m.message_id)
+        except Exception:
+            logging.exception("yordam")
+    await m.answer("✅ Adminga yuborildi.")
+
+@dp.message(F.chat.type == "private", F.text, F.reply_to_message.text.startswith("🆘 Yordam so'rovi"), lambda m: m.from_user.id in ADMINS)
+async def help_answer(m: Message):
+    try:
+        uid = int(m.reply_to_message.text.split("\n")[1].split()[1])
+        await bot.send_message(uid, f"🆘 Admin javobi\n{m.text}")
+        await m.answer("✅ Yuborildi.")
+    except Exception:
+        await m.answer("Yuborilmadi.")
+
+@dp.callback_query(F.data.startswith(("t:", "f:")))
+async def tools(c: CallbackQuery):
+    if c.from_user.id not in ADMINS:
+        return await c.answer()
+    await c.answer()
+    m = c.message.model_copy(update={"from_user": c.from_user}).as_(bot)
+    if c.data == "t:fill":
+        kb = [[B(text=f"⭐ {n}", callback_data=f"f:{n}") for n in (15, 25, 50)],
+              [B(text=f"⭐ {n}", callback_data=f"f:{n}") for n in (100, 500, 1000)],
+              [B(text="⬅️ Orqaga", callback_data="adm:back")]]
+        have = (await bot.get_my_star_balance()).amount
+        await m.edit_text(f"⭐ Bot balansi\nHozir: {have} Stars. Qancha qo'shamiz?", reply_markup=KB(inline_keyboard=kb))
+    elif c.data.startswith("f:"):
+        await fill(m, CommandObject(command="fill", args=c.data[2:]))
+    elif c.data == "t:smm":
+        await smm_check(m)
+    elif c.data == "t:gifts":
+        await gift_check(m)
+
 @dp.message(F.chat.type == "private", F.text, ~F.text.startswith("/"), lambda m: WAIT.get(m.from_user.id) == "PROMO")
 async def new_promo(m: Message):
     try:
@@ -321,7 +397,8 @@ def green(text, **kw):
 def home_kb():
     return KB(inline_keyboard=[[green("🛍 Do'konga o'tish", web_app=WebAppInfo(url=URL))],
         [green("🎁 Kunlik sovg'a", callback_data="u:daily")],
-        [green("💳 Balans to'ldirish", callback_data="u:top"), green("👥 Referal", callback_data="u:ref")]])
+        [green("💳 Balans to'ldirish", callback_data="u:top"), green("👥 Referal", callback_data="u:ref")],
+        [B(text="🆘 Yordam", callback_data="help")]])
 
 def welcome(uid, name):
     return (f"👋 Assalomu alaykum, {name}!\n\n"
@@ -333,6 +410,7 @@ def welcome(uid, name):
 
 @dp.message(Command("start"), F.chat.type == "private")
 async def start(m: Message):
+    WAIT.pop(m.from_user.id, None)
     await reply(m, welcome(m.from_user.id, m.from_user.first_name), reply_markup=home_kb())
 
 @dp.callback_query(F.data.startswith(("u:", "amt:")))
@@ -356,7 +434,7 @@ async def user_menu(c: CallbackQuery):
             text = "Bugungi sovg'ani oldingiz. Ertaga yana keling 🌿"
         kb = KB(inline_keyboard=[back])
     elif c.data == "u:top":
-        rows = [[green(f"{v} so'm", callback_data=f"amt:{v}") for v in pair]
+        rows = [[green(f"💵 {v} so'm", callback_data=f"amt:{v}") for v in pair]
                 for pair in ((10000, 25000), (50000, 100000), (250000, 500000))]
         text, kb = "💳 Summani tanlang.\nBoshqa summa: /topup 70000", KB(inline_keyboard=rows + [back])
     elif c.data == "u:ref":
@@ -383,7 +461,7 @@ async def my_id(m: Message):
 async def send_panel(chat, note=""):
     def one(q):
         return db.execute(q).fetchone()[0]
-    text = (note + "\n\n" if note else "") + (
+    text = (note or "⚙️ Admin panel") + "\n\n" + (
         f"Foydalanuvchilar: {one('SELECT COUNT(*) FROM users')}\n"
         f"Sotuv: {one('''SELECT COALESCE(SUM(price),0) FROM orders WHERE status='done' ''')} so'm\n"
         f"Kutilayotgan cheklar: {one('''SELECT COUNT(*) FROM topups WHERE status='wait' ''')}\n"
@@ -391,7 +469,10 @@ async def send_panel(chat, note=""):
         f"1 oylik Premium: {ITEMS.get('Premium 1 oy', ['sotilmaydi'])[0]}\n"
         f"Kanallar: {', '.join(CHANNELS) or 'yo‘q'}\n"
         f"Referal bonusi: {REF_BONUS} so'm")
-    kb = [[B(text=t, callback_data="set:" + k)] for k, t in LABELS.items()]
+    icons = {"PREMIUM1_PRICE": "👑", "CHANNELS": "📢", "REF_BONUS": "🤝", "DAILY_MAX": "🎁", "REVIEWS": "⭐"}
+    kb = [[B(text=f"{icons.get(k, '⚙️')} {t}", callback_data="set:" + k)] for k, t in LABELS.items()]
+    kb += [[B(text="⭐ Bot balansi", callback_data="t:fill"), B(text="💼 SmmUpper", callback_data="t:smm")],
+           [B(text="🎀 Sovg'alarni tekshirish", callback_data="t:gifts")]]
     kb += [[B(text=t, callback_data="adm:" + k)] for k, t in (("bal", "💰 Balans o'zgartirish"),
            ("send", "📣 Rassilka"), ("ref", "👥 Referal reyting"), ("p1", "👑 1 oylik buyurtmalar"))]
     kb += [[B(text="🎟 Promokod", callback_data="x:promo"), B(text="🏆 Oylik top-3", callback_data="x:month")]]
@@ -442,7 +523,7 @@ async def reply(m, text, **kw):
 
 @dp.message.outer_middleware()
 async def clean(handler, m, data):
-    typed = WAIT.get(m.from_user.id) not in (None, "SEND")
+    typed = WAIT.get(m.from_user.id) not in (None, "SEND", "HELP")
     try:
         return await handler(m, data)
     finally:
@@ -589,6 +670,14 @@ async def smm(action, **params):
 def auto(kind, val):
     return bool(SMM_KEY) and (kind == "stars" or (kind == "premium" and val[0] != 1))
 
+@dp.message(Command("gifts"), F.chat.type == "private")
+async def gift_check(m: Message):
+    if m.from_user.id not in ADMINS:
+        return
+    have = {(g.sticker.emoji, g.star_count) for g in (await bot.get_available_gifts()).gifts}
+    await reply(m, "Botdan yuborib bo'ladimi:\n" + "\n".join(
+        f"{'✅' if v[2] in have else '❌'} {n} ({v[2][1]} Stars)" for n, v in ITEMS.items() if v[1] == "gift"))
+
 @dp.message(Command("fill"), F.chat.type == "private")
 async def fill(m: Message, command: CommandObject):
     if m.from_user.id not in ADMINS:
@@ -649,8 +738,10 @@ async def provider_order(tg, name, i, to, mark):
     await ask_rating(tg.id, i)
     return f"{name}: qabul qilindi, yuborilmoqda"
 
-async def deliver(tg, name, to=""):
+async def deliver(tg, name, to="", rcpt=None, note="", anon=False):
     price, kind, val = ITEMS[name]
+    if kind == "gift" and anon:
+        price += price // 10
     i = db.execute("INSERT INTO orders(user,item,price,status) VALUES(?,?,?,'new')", (tg.id, name, price)).lastrowid
     def mark(s):
         db.execute("UPDATE orders SET status=? WHERE id=?", (s, i))
@@ -659,7 +750,7 @@ async def deliver(tg, name, to=""):
     try:
         if manual(name):
             mark("manual")
-            await admins(f"Buyurtma #{i}: {name}\nKimga: @{to or tg.username}\nXaridor ID: {tg.id}\nFragment orqali yuboring.",
+            await admins(f"Buyurtma #{i}: {name}\nKimga: @{to or tg.username or '-'}\nXaridor ID: {tg.id}\nFragment orqali yuboring.",
                          reply_markup=buttons("st", i, "✅ Yuborildi", "↩️ Pulni qaytarish"))
             return f"{name}: admin yuboradi"
         if kind == "premium":
@@ -669,7 +760,8 @@ async def deliver(tg, name, to=""):
             g = next((g for g in gifts if (g.sticker.emoji, g.star_count) == val), None)
             if not g:
                 raise LookupError("gift topilmadi")
-            await bot.send_gift(gift_id=g.id, user_id=tg.id)
+            sign = "" if anon else f"\n— {'@' + tg.username if tg.username else tg.first_name}"
+            await bot.send_gift(gift_id=g.id, user_id=rcpt or tg.id, text=(note[:128 - len(sign) - 4] + sign).strip() or None)
         mark("done")
         await ask_rating(tg.id, i)
         return f"{name}: yuborildi"
@@ -726,14 +818,21 @@ async def api(req):
             "topups": q("SELECT 'Balans',sum,status FROM topups WHERE user=? ORDER BY id DESC LIMIT 30", tg.id),
             "top": q("SELECT n.name,COUNT(*),SUM(o.price),p.url FROM orders o JOIN names n ON n.id=o.user LEFT JOIN photos p ON p.id=o.user WHERE o.status='done' GROUP BY o.user ORDER BY 3 DESC LIMIT 10")})
     to = str(data.get("to") or tg.username or "").lstrip("@")
-    cost = sum(ITEMS[n][0] for n in names)
+    anon, note = bool(data.get("anon")), str(data.get("note") or "").strip()[:80]
+    cost = sum(ITEMS[n][0] + (ITEMS[n][0] // 10 if anon and ITEMS[n][1] == "gift" else 0) for n in names)
+    rcpt = tg.id
+    if any(ITEMS[n][1] == "gift" for n in names) and to and to.lower() != (tg.username or "").lower():
+        row = db.execute("SELECT id FROM unames WHERE username=?", (to.lower(),)).fetchone()
+        if not row:
+            return web.json_response({"error": "Sovg'a olishi uchun u avval shu botga /start bosishi kerak."}, status=400)
+        rcpt = row[0]
     if data.get("total") != cost:
         return web.json_response({"error": "Narx o'zgargan."}, status=409)
-    if any(manual(n) for n in names) and not (4 <= len(to) <= 32 and to.replace("_", "").isalnum()):
+    if any(ITEMS[n][1] != "gift" for n in names) and not (4 <= len(to) <= 32 and to.replace("_", "").isalnum()):
         return web.json_response({"error": "Username noto'g'ri."}, status=400)
     if not db.execute("UPDATE users SET bal=bal-? WHERE id=? AND bal>=?", (cost, tg.id, cost)).rowcount:
         return web.json_response({"error": "Balans yetarli emas. Botda /topup yozing."}, status=402)
-    result = [await deliver(tg, n, to) for n in names]
+    result = [await deliver(tg, n, to, rcpt, note, anon) for n in names]
     return web.json_response({"bal": user(tg.id)[0], "result": result})
 
 async def mini(req):
@@ -797,6 +896,14 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080))).start()
     await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Do'kon", web_app=WebAppInfo(url=URL)))
+    cmds = [BotCommand(command="start", description="🏠 Bosh menyu"), BotCommand(command="help", description="🆘 Yordam")]
+    await bot.set_my_commands(cmds)
+    for a in ADMINS:
+        try:
+            await bot.set_my_commands(cmds + [BotCommand(command="admin", description="⚙️ Admin panel")],
+                                      scope=BotCommandScopeChat(chat_id=a))
+        except Exception:
+            logging.exception("admin buyruqlari")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
