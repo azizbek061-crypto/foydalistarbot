@@ -651,7 +651,7 @@ async def api(req):
     return web.json_response({"bal": user(tg.id)[0], "result": result})
 
 async def mini(req):
-    return web.FileResponse(HERE / "app.html")
+    return web.FileResponse(HERE / "app.html", headers={"Cache-Control": "no-store"})
 
 async def index(req):
     html = (HERE / "index.html").read_text(encoding="utf-8")
