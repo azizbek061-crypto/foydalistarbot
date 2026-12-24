@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup as KB,
-                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp, BufferedInputFile)
+                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp, BufferedInputFile, LabeledPrice, PreCheckoutQuery)
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -588,6 +588,27 @@ async def smm(action, **params):
 
 def auto(kind, val):
     return bool(SMM_KEY) and (kind == "stars" or (kind == "premium" and val[0] != 1))
+
+@dp.message(Command("fill"), F.chat.type == "private")
+async def fill(m: Message, command: CommandObject):
+    if m.from_user.id not in ADMINS:
+        return
+    n = (command.args or "").strip()
+    if not (n.isdecimal() and 1 <= int(n) <= 10000):
+        have = (await bot.get_my_star_balance()).amount
+        return await reply(m, f"Botda {have} Stars bor.\nTo'ldirish: /fill 100")
+    await m.answer_invoice(title="Bot balansi", description=f"Botga {n} Stars qo'shish",
+                           payload="fill", currency="XTR", prices=[LabeledPrice(label="Stars", amount=int(n))])
+
+@dp.pre_checkout_query()
+async def checkout(q: PreCheckoutQuery):
+    ok = q.invoice_payload == "fill" and q.from_user.id in ADMINS
+    await q.answer(ok=ok, error_message=None if ok else "Bu to'lov faqat admin uchun.")
+
+@dp.message(F.successful_payment)
+async def filled(m: Message):
+    have = (await bot.get_my_star_balance()).amount
+    await reply(m, f"✅ {m.successful_payment.total_amount} Stars qo'shildi. Botda: {have} Stars")
 
 @dp.message(Command("smm"), F.chat.type == "private")
 async def smm_check(m: Message):
