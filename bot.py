@@ -1,4 +1,5 @@
-import asyncio, json, logging, os, sqlite3, time
+import asyncio, json, logging, os, sqlite3, time, uuid
+import aiohttp
 from pathlib import Path
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -327,7 +328,7 @@ def welcome(uid, name):
             "🌿 Foydalistarbot'ga xush kelibsiz.\n\n"
             "⭐ Stars, 👑 Premium va 🎁 sovg'alarni shu yerdan oson olasiz. "
             "Premium (3, 6, 12 oy) va sovg'alar avtomatik yuboriladi, "
-            "Stars buyurtmangizni esa admin yetkazib beradi.\n\n"
+            f"{'Stars ham avtomatik yuboriladi.' if SMM_KEY else 'Stars buyurtmangizni esa admin yetkazib beradi.'}\n\n"
             f"💰 Balansingiz: {user(uid)[0]} so'm")
 
 @dp.message(Command("start"), F.chat.type == "private")
@@ -565,11 +566,67 @@ async def decide(c: CallbackQuery):
     if kind == "st" and ok == "1":
         await ask_rating(uid, int(i))
 
+SMM_KEY = (os.getenv("PROVIDER_API_KEY") or os.getenv("SMMUPPER_API_KEY") or "").strip()
+SMM_URL = "https://smmupper.uz/api/v2"
+
+async def smm(action, **params):
+    # Kalit URL ichida ketadi: xato matnini hech qachon logga yoki chatga chiqarmang
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as ses:
+        async with ses.get(SMM_URL, params={"action": action, "api_key": SMM_KEY, **params}) as resp:
+            data = await resp.json(content_type=None)
+    if not isinstance(data, dict) or "success" not in data:
+        raise ValueError("kutilmagan javob")
+    return data
+
+def auto(kind, val):
+    return bool(SMM_KEY) and (kind == "stars" or (kind == "premium" and val[0] != 1))
+
+@dp.message(Command("smm"), F.chat.type == "private")
+async def smm_check(m: Message):
+    if m.from_user.id not in ADMINS:
+        return
+    if not SMM_KEY:
+        return await reply(m, "PROVIDER_API_KEY Render'da kiritilmagan.")
+    try:
+        d = await smm("getBalance")
+    except Exception as e:
+        return await reply(m, f"SmmUpper javob bermadi ({type(e).__name__}).")
+    d.pop("api_key", None)
+    await reply(m, f"SmmUpper javobi:\n{str(d)[:500]}")
+
+async def provider_order(tg, name, i, to, mark):
+    price, kind, val = ITEMS[name]
+    who = (to or tg.username or "").lstrip("@")
+    extra = {"amount": val} if kind == "stars" else {"months": val[0]}
+    try:
+        if not who:
+            d = {"success": False, "error": "username yo'q"}
+        else:
+            d = await smm("buyStars" if kind == "stars" else "buyPremium",
+                          username=who, request_id=uuid.uuid4().hex, **extra)
+    except Exception as e:
+        # Natija noma'lum: qayta yubormaymiz va pulni o'zicha qaytarmaymiz
+        mark("manual")
+        await admins(f"Buyurtma #{i} ({name} → @{who}): SmmUpper javobi noma'lum ({type(e).__name__}). "
+                     "SmmUpper'da tekshiring!", reply_markup=buttons("st", i, "✅ Yetib borgan", "↩️ Pulni qaytarish"))
+        return f"{name}: tekshirilmoqda"
+    if not d["success"]:
+        mark("failed")
+        credit(tg.id, price)
+        await admins(f"Buyurtma #{i} ({name} → @{who}) rad etildi: {d.get('error')}. Pul mijozga qaytdi.")
+        return f"{name}: bajarilmadi, pul qaytdi"
+    mark("done")
+    await admins(f"✅ Buyurtma #{i}: {name} → @{who}. SmmUpper buyurtma: {d.get('order_id', '—')}")
+    await ask_rating(tg.id, i)
+    return f"{name}: qabul qilindi, yuborilmoqda"
+
 async def deliver(tg, name, to=""):
     price, kind, val = ITEMS[name]
     i = db.execute("INSERT INTO orders(user,item,price,status) VALUES(?,?,?,'new')", (tg.id, name, price)).lastrowid
     def mark(s):
         db.execute("UPDATE orders SET status=? WHERE id=?", (s, i))
+    if auto(kind, val):
+        return await provider_order(tg, name, i, to, mark)
     try:
         if manual(name):
             mark("manual")
