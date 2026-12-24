@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup as KB,
-                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp)
+                           InlineKeyboardButton as B, WebAppInfo, MenuButtonWebApp, BufferedInputFile)
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -178,7 +178,7 @@ async def track(m, new):
 async def ask_rating(uid, order):
     kb = KB(inline_keyboard=[[B(text=f"{n}⭐", callback_data=f"rate:{order}:{n}") for n in range(1, 6)]])
     try:
-        await bot.send_message(uid, "Xaridingiz yoqdimi? Baholang:", reply_markup=kb)
+        await notify(uid, "✅ Xaridingiz qabul qilindi. Baholang:", reply_markup=kb)
     except Exception:
         pass
 
@@ -189,7 +189,7 @@ async def rate(c: CallbackQuery):
     if not row or n not in "12345" or not db.execute("INSERT OR IGNORE INTO ratings VALUES(?,?)", (order, n)).rowcount:
         return await c.answer()
     await c.answer("Rahmat!")
-    await c.message.edit_text("Bahoyingiz uchun rahmat 🌿")
+    await drop(c.message.chat.id, c.message.message_id)
     if REVIEWS and int(n) >= 4:
         try:
             await bot.send_message(REVIEWS, f"{'⭐' * int(n)}\n{c.from_user.first_name[:1]}*** — {row[0]}")
@@ -558,13 +558,21 @@ async def decide(c: CallbackQuery):
             credit(uid, price)
         text = f"{item} yuborildi." if ok == "1" else f"{item} bekor qilindi, pul balansga qaytdi."
     await c.answer("Bajarildi")
-    await c.message.edit_reply_markup(reply_markup=None)
+    await drop(c.message.chat.id, c.message.message_id)
     try:
-        await bot.send_message(uid, text)
+        await notify(uid, text)
     except Exception:
         logging.exception("mijozga xabar")
     if kind == "st" and ok == "1":
         await ask_rating(uid, int(i))
+
+NOTE = {}
+
+async def notify(uid, text, **kw):
+    old = NOTE.get(uid)
+    NOTE[uid] = (await bot.send_message(uid, text, **kw)).message_id
+    if old:
+        await drop(uid, old)
 
 SMM_KEY = (os.getenv("PROVIDER_API_KEY") or os.getenv("SMMUPPER_API_KEY") or "").strip()
 SMM_URL = "https://smmupper.uz/api/v2"
@@ -616,7 +624,7 @@ async def provider_order(tg, name, i, to, mark):
         await admins(f"Buyurtma #{i} ({name} → @{who}) rad etildi: {d.get('error')}. Pul mijozga qaytdi.")
         return f"{name}: bajarilmadi, pul qaytdi"
     mark("done")
-    await admins(f"✅ Buyurtma #{i}: {name} → @{who}. SmmUpper buyurtma: {d.get('order_id', '—')}")
+    logging.info("buyurtma %s smmupper=%s", i, d.get("order_id"))
     await ask_rating(tg.id, i)
     return f"{name}: qabul qilindi, yuborilmoqda"
 
@@ -692,7 +700,7 @@ async def api(req):
         return web.json_response({"ok": True})
     if not names:
         q = lambda sql, *p: db.execute(sql, p).fetchall()
-        return web.json_response({"bal": bal, "prices": ITEMS,
+        return web.json_response({"bal": bal, "prices": ITEMS, "card": [CARD, OWNER],
             "orders": q("SELECT item,price,status FROM orders WHERE user=? ORDER BY id DESC LIMIT 30", tg.id),
             "topups": q("SELECT 'Balans',sum,status FROM topups WHERE user=? ORDER BY id DESC LIMIT 30", tg.id),
             "top": q("SELECT n.name,COUNT(*),SUM(o.price),p.url FROM orders o JOIN names n ON n.id=o.user LEFT JOIN photos p ON p.id=o.user WHERE o.status='done' GROUP BY o.user ORDER BY 3 DESC LIMIT 10")})
@@ -710,6 +718,50 @@ async def api(req):
 async def mini(req):
     return web.FileResponse(HERE / "app.html", headers={"Cache-Control": "no-store"})
 
+async def receipt_api(req):
+    def err(text):
+        return web.json_response({"error": text}, status=400)
+    try:
+        form = await req.post()
+        init = safe_parse_webapp_init_data(TOKEN, form["init"])
+        assert time.time() - init.auth_date.timestamp() <= 86400
+        tg, amount = init.user, int(form["amount"])
+        raw = form["file"].file.read()
+    except Exception:
+        return err("Yuborilmadi. Rasm 8 MB dan kichik bo'lsin, botdan qayta oching.")
+    if not 1000 <= amount <= 5_000_000:
+        return err("Summa 1000 dan 5000000 gacha.")
+    if raw[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    elif raw[:4] == b"\x89PNG":
+        ext = "png"
+    elif raw[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        return err("JPG yoki PNG rasm yuboring.")
+    if not await subscribed(tg.id):
+        return err("Avval kanalga obuna bo'ling.")
+    user(tg.id)
+    if db.execute("SELECT COUNT(*) FROM topups WHERE user=? AND status='wait'", (tg.id,)).fetchone()[0] >= 3:
+        return err("Oldingi cheklaringiz tekshirilmoqda, biroz kuting.")
+    i = db.execute("INSERT INTO topups(user,sum) VALUES(?,?)", (tg.id, amount)).lastrowid
+    kw = dict(caption=f"Chek #{i}\n{tg.first_name} (ID {tg.id})\n{amount} so'm\nRasmdagi summani bankda tekshiring!",
+              reply_markup=buttons("top", i, "✅ Tasdiqlash", "❌ Rad etish"))
+    ok = 0
+    for a in ADMINS:
+        try:
+            try:
+                await bot.send_photo(a, BufferedInputFile(raw, f"chek.{ext}"), **kw)
+            except TelegramBadRequest:
+                await bot.send_document(a, BufferedInputFile(raw, f"chek.{ext}"), **kw)
+            ok += 1
+        except Exception:
+            logging.exception("chek yuborilmadi")
+    if not ok:
+        db.execute("UPDATE topups SET status='rejected' WHERE id=?", (i,))
+        return err("Chek adminga yetmadi. Qayta urinib ko'ring.")
+    return web.json_response({"ok": True})
+
 async def index(req):
     html = (HERE / "index.html").read_text(encoding="utf-8")
     extra = '<script src="https://telegram.org/js/telegram-web-app.js"></script><script src="/app.js"></script>'
@@ -717,8 +769,8 @@ async def index(req):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    app = web.Application()
-    app.add_routes([web.get("/", mini), web.get("/3d", index), web.post("/api", api),
+    app = web.Application(client_max_size=8 * 1024 ** 2)
+    app.add_routes([web.get("/", mini), web.get("/3d", index), web.post("/api", api), web.post("/receipt", receipt_api),
                     web.get("/app.js", lambda r: asyncio.sleep(0, web.FileResponse(HERE / "app.js")))])
     runner = web.AppRunner(app)
     await runner.setup()
